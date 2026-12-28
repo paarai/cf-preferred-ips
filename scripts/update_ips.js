@@ -9,7 +9,7 @@ const SOURCES = [
   'https://ips.gaoji.uk/best_ips.txt',
 ];
 const CF_TLS_PORTS = new Set(['443', '2053', '2083', '2087', '2096', '8443']);
-const MAX_ENTRIES = 100;
+const MAX_ENTRIES = 10;
 const OUT = path.resolve(__dirname, '..', 'ips.txt');
 
 async function fetchText(url) {
