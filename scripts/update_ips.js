@@ -1,16 +1,23 @@
 #!/usr/bin/env node
-// 拉取公开 Cloudflare 优选 IP 列表，规范化为 WorkerVless2sub 的 ADDAPI 格式
+// 拉取 Cloudflare 优选 IP，做 TLS 连通性探测 + 速度过滤后写入 ADDAPI 用的 ips.txt
 const fs = require('fs');
 const path = require('path');
+const tls = require('tls');
 
 const SOURCES = [
   'https://raw.githubusercontent.com/cmliu/WorkerVless2sub/main/addressesapi.txt',
-  'https://raw.githubusercontent.com/joname1/BestCFip/main/ipv4.txt',
   'https://ips.gaoji.uk/best_ips.txt',
 ];
 const CF_TLS_PORTS = new Set(['443', '2053', '2083', '2087', '2096', '8443']);
 const MAX_ENTRIES = 20;
+const MIN_SPEED_MBPS = 5; // 测速源里低于该速度的丢掉
+const PROBE_TIMEOUT_MS = 5000;
+const CONCURRENCY = 8;
 const OUT = path.resolve(__dirname, '..', 'ips.txt');
+const sniArgIdx = process.argv.indexOf('--sni');
+const SNI = sniArgIdx >= 0 && process.argv[sniArgIdx + 1]
+  ? process.argv[sniArgIdx + 1]
+  : 'speed.cloudflare.com';
 
 async function fetchText(url) {
   const res = await fetch(url, {
@@ -27,10 +34,45 @@ function cleanRemark(text) {
   return first.replace(/[^A-Za-z0-9_-]/g, '') || 'CF';
 }
 
+function parseSpeed(text) {
+  const m = (text || '').match(/([\d.]+)\s*Mbps/i);
+  return m ? parseFloat(m[1]) : 0;
+}
+
+function parseLatency(text) {
+  const m = (text || '').match(/([\d.]+)\s*ms/i);
+  return m ? parseFloat(m[1]) : 99999;
+}
+
+// 带 SNI 做 TLS 握手，验证该 IP:端口确实是能处理该域名的 Cloudflare 入口
+function probeTls(host, port) {
+  return new Promise(resolve => {
+    const socket = tls.connect(
+      { host, port, servername: SNI, rejectUnauthorized: true, timeout: PROBE_TIMEOUT_MS },
+      () => { socket.end(); resolve(true); }
+    );
+    socket.on('timeout', () => { socket.destroy(); resolve(false); });
+    socket.on('error', () => { socket.destroy(); resolve(false); });
+  });
+}
+
+async function runPool(items, limit, fn) {
+  const results = new Array(items.length);
+  let idx = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (idx < items.length) {
+      const i = idx++;
+      results[i] = await fn(items[i]);
+    }
+  }));
+  return results;
+}
+
 (async () => {
-  const perSource = [];
-  for (const url of SOURCES) {
-    const list = [];
+  const candidates = [];
+  const seen = new Set();
+  for (let sourceIdx = 0; sourceIdx < SOURCES.length; sourceIdx++) {
+    const url = SOURCES[sourceIdx];
     try {
       const content = await fetchText(url);
       for (const raw of content.split(/\r?\n/)) {
@@ -41,33 +83,38 @@ function cleanRemark(text) {
         if (!m) continue;
         const port = m[2] || '443';
         if (!CF_TLS_PORTS.has(port)) continue;
-        list.push(`${m[1]}:${port}#${cleanRemark(remark)}`);
+        const key = `${m[1]}:${port}`;
+        if (seen.has(key)) continue;
+        const speed = parseSpeed(remark);
+        // 测速源带 Mbps 字段时按速度下限过滤；静态优选列表无速度字段则保留待探测
+        if (speed > 0 && speed < MIN_SPEED_MBPS) continue;
+        seen.add(key);
+        candidates.push({ ip: m[1], port, key, remark: cleanRemark(remark), speed, latency: parseLatency(remark), sourceIdx });
       }
     } catch (e) {
       console.error(`[WARN] skip ${url}: ${e.message}`);
     }
-    perSource.push(list);
   }
-
-  // 轮询合并各源，保证每个数据源的地址都能进入订阅，而非被前一个源挤掉
-  const seen = new Set();
-  const entries = [];
-  const maxLen = Math.max(0, ...perSource.map(list => list.length));
-  for (let i = 0; i < maxLen; i++) {
-    for (const list of perSource) {
-      const item = list[i];
-      if (!item) continue;
-      const key = item.split('#')[0];
-      if (seen.has(key)) continue;
-      seen.add(key);
-      entries.push(item);
-    }
-  }
-  if (entries.length === 0) {
-    console.error('[ERROR] no valid addresses fetched');
+  if (candidates.length === 0) {
+    console.error('[ERROR] no valid candidates fetched');
     process.exit(1);
   }
-  const out = entries.slice(0, MAX_ENTRIES).join('\n') + '\n';
+
+  console.log(`probing ${candidates.length} candidates via TLS SNI=${SNI} ...`);
+  const ok = await runPool(candidates, CONCURRENCY, async item => {
+    const pass = await probeTls(item.ip, item.port);
+    return pass ? item : null;
+  });
+  const alive = ok.filter(Boolean);
+  if (alive.length === 0) {
+    console.error('[ERROR] all candidates failed TLS probe');
+    process.exit(1);
+  }
+
+  // 静态源优先（保底已知可用 IP），其余按实测延迟从低到高、速度从高到低
+  alive.sort((a, b) => (a.sourceIdx - b.sourceIdx) || (a.latency - b.latency) || (b.speed - a.speed));
+  const picked = alive.slice(0, MAX_ENTRIES);
+  const out = picked.map(item => `${item.key}#${item.remark}`).join('\n') + '\n';
   fs.writeFileSync(OUT, out, 'utf8');
-  console.log(`wrote ${Math.min(entries.length, MAX_ENTRIES)} addresses to ${OUT}`);
+  console.log(`wrote ${picked.length}/${alive.length} alive addresses to ${OUT}`);
 })();
